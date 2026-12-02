@@ -1,0 +1,9 @@
+Package: com.myanmar.pyidaungsu8
+Name: Pyidaungsu & MM Keyboard (iOS 8)
+Depends: mobilesubstrate, firmware (>= 8.0), firmware (<< 9.0)
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: All-in-one Myanmar Unicode font fallback & smart keyboard overlay for iOS 8.x (armv7 + arm64).
+Maintainer: Myanmar iOS8 User
+Author: Myanmar iOS8 User
+Section: System

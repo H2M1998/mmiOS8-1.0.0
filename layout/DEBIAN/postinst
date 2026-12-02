@@ -1,0 +1,16 @@
+#!/bin/bash
+set -e
+
+FONT_PATH="/System/Library/Fonts/Cache/Pyidaungsu.ttf"
+if [ -f "$FONT_PATH" ]; then
+    chmod 0644 "$FONT_PATH"
+    chown root:wheel "$FONT_PATH"
+fi
+
+if [ -x "/usr/bin/mmfontpatch" ]; then
+    /usr/bin/mmfontpatch install
+fi
+
+rm -rf /var/mobile/Library/Caches/com.apple.UIStatusBar* 2>/dev/null || true
+echo "Please enable Estonian (et_EE) in Settings > General > Keyboard, then reboot your iOS 8 device."
+exit 0
