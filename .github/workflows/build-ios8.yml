@@ -1,0 +1,68 @@
+name: Build iOS 8 (armv7 + arm64) (.deb)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-ios8:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot git perl curl wget xz-utils zstd unzip libtinfo6 libplist-2.0-4
+          sudo apt-get install -y libxml2 libplist-utils || true
+
+      - name: Setup Theos, Linux iOS Toolchain & iOS 8 (armv7 + arm64) SDK
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/toolchain" "$HOME/theos/sdks"
+
+          curl -fSL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz" -o /tmp/iOSToolchain.tar.xz
+          tar -xJf /tmp/iOSToolchain.tar.xz -C "$HOME/theos/toolchain/"
+          rm -f /tmp/iOSToolchain.tar.xz
+
+          if [ ! -x "$HOME/theos/toolchain/linux/iphone/bin/clang" ]; then
+            echo "ERROR: clang missing in $HOME/theos/toolchain/linux/iphone/bin/"
+            ls -la "$HOME/theos/toolchain" || true
+            exit 1
+          fi
+
+          git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos-sdks"
+          cp -r "$HOME/theos-sdks"/iPhoneOS*.sdk "$HOME/theos/sdks/" || true
+
+          echo "Available SDKs:"
+          ls -1 "$HOME/theos/sdks"
+
+      - name: Normalize script permissions & build .deb
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$THEOS/bin:$THEOS/toolchain/linux/iphone/bin:$PATH"
+          chmod 0755 layout/DEBIAN/postinst layout/DEBIAN/prerm
+
+          SDK_VER=""
+          for ver in 11.4 12.4 13.7; do
+            if [ -d "$THEOS/sdks/iPhoneOS${ver}.sdk" ]; then
+              SDK_VER="$ver"
+              break
+            fi
+          done
+
+          if [ -n "$SDK_VER" ]; then
+            echo "Building armv7 arm64 with iPhoneOS${SDK_VER}.sdk"
+            make clean package FINALPACKAGE=1 ARCHS="armv7 arm64" TARGET="iphone:clang:${SDK_VER}:8.0" ADDITIONAL_CFLAGS="-fno-exceptions" THEOS_PLATFORM_DEB_COMPRESSION_TYPE="gzip"
+          else
+            make clean package FINALPACKAGE=1 ARCHS="armv7 arm64" TARGET="iphone:clang:latest:8.0" ADDITIONAL_CFLAGS="-fno-exceptions" THEOS_PLATFORM_DEB_COMPRESSION_TYPE="gzip"
+          fi
+
+      - name: Upload built .deb package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios8-myanmar-deb
+          path: packages/*.deb
