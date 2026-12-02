@@ -4,6 +4,7 @@
 #import <CoreText/CoreText.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #include <pthread.h>
 #include <substrate.h>
@@ -599,6 +600,123 @@ static UIImage *MMRenderCombiningKeyImage(unichar markChar, CGSize btnSize, CGFl
 @property (nonatomic, assign) NSInteger layerIndex; // 0 = normal, 1 = shift, 2 = symbols
 @end
 
+static void MMUpdateLayoutOverlay(UIKeyboardLayoutStar *layout);
+
+static void MMSwitchToNextInputMode(UIKeyboardImpl *impl, UIView *overlayView) {
+    if (!impl) return;
+    __weak UIView *weakOverlay = overlayView;
+    void (^refreshOverlay)(void) = ^{
+        void (^checkOnce)(void) = ^{
+            UIView *ov = weakOverlay;
+            Class starCls = NSClassFromString(@"UIKeyboardLayoutStar");
+            if (ov && ov.superview && starCls && [ov.superview isKindOfClass:starCls]) {
+                MMUpdateLayoutOverlay((UIKeyboardLayoutStar *)ov.superview);
+            }
+        };
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), checkOnce);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), checkOnce);
+    };
+
+    SEL nextCtxSel = NSSelectorFromString(@"setInputModeToNextInPreferredListWithExecutionContext:");
+    SEL taskQueueSel = NSSelectorFromString(@"taskQueue");
+    if ([impl respondsToSelector:nextCtxSel] && [impl respondsToSelector:taskQueueSel]) {
+        id tq = ((id (*)(id, SEL))objc_msgSend)(impl, taskQueueSel);
+        if (tq) {
+            SEL perfSel = NSSelectorFromString(@"performTask:");
+            SEL addSel = NSSelectorFromString(@"addTask:");
+            void (^taskBlock)(id) = ^(id ctx) {
+                ((void (*)(id, SEL, id))objc_msgSend)(impl, nextCtxSel, ctx);
+            };
+            if ([tq respondsToSelector:perfSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(tq, perfSel, [taskBlock copy]);
+                refreshOverlay();
+                return;
+            } else if ([tq respondsToSelector:addSel]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(tq, addSel, [taskBlock copy]);
+                refreshOverlay();
+                return;
+            }
+        }
+    }
+
+    SEL sel1 = NSSelectorFromString(@"setInputModeToNextInPreferredList");
+    if ([impl respondsToSelector:sel1]) {
+        ((void (*)(id, SEL))objc_msgSend)(impl, sel1);
+        refreshOverlay();
+        return;
+    }
+    SEL sel2 = NSSelectorFromString(@"nextInputMode");
+    if ([impl respondsToSelector:sel2]) {
+        ((void (*)(id, SEL))objc_msgSend)(impl, sel2);
+        refreshOverlay();
+        return;
+    }
+
+    typedef NSArray *(*ActiveModesFn)(void);
+    static ActiveModesFn activeFn = NULL;
+    static dispatch_once_t onceTok;
+    dispatch_once(&onceTok, ^{
+        activeFn = (ActiveModesFn)dlsym(RTLD_DEFAULT, "UIKeyboardGetActiveInputModes");
+    });
+    NSString *curMode = MMGetCurrentInputMode();
+    NSArray *modes = activeFn ? activeFn() : nil;
+    NSString *nextMode = nil;
+    if (modes.count > 1) {
+        NSUInteger curIdx = NSNotFound;
+        if (curMode) {
+            curIdx = [modes indexOfObject:curMode];
+            if (curIdx == NSNotFound) {
+                for (NSUInteger i = 0; i < modes.count; i++) {
+                    id m = modes[i];
+                    if ([m isKindOfClass:[NSString class]] && [(NSString *)m hasPrefix:kMMTargetModePrefix]) {
+                        curIdx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        NSUInteger nextIdx = (curIdx == NSNotFound) ? 0 : ((curIdx + 1) % modes.count);
+        id cand = modes[nextIdx];
+        if ([cand isKindOfClass:[NSString class]]) {
+            nextMode = (NSString *)cand;
+        }
+    }
+
+    if (nextMode) {
+        SEL setUserSel = NSSelectorFromString(@"setInputMode:userInitiated:");
+        SEL setModeSel = NSSelectorFromString(@"setInputMode:");
+        if ([impl respondsToSelector:setUserSel]) {
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(impl, setUserSel, nextMode, YES);
+            refreshOverlay();
+            return;
+        }
+        if ([impl respondsToSelector:setModeSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(impl, setModeSel, nextMode);
+            refreshOverlay();
+            return;
+        }
+    }
+
+    Class imcCls = NSClassFromString(@"UIKeyboardInputModeController");
+    SEL sharedSel = NSSelectorFromString(@"sharedInputModeController");
+    if (imcCls && [imcCls respondsToSelector:sharedSel]) {
+        id imc = ((id (*)(id, SEL))objc_msgSend)(imcCls, sharedSel);
+        SEL enabledSel = NSSelectorFromString(@"enabledInputModes");
+        SEL curModeSel = NSSelectorFromString(@"currentInputMode");
+        SEL setCurSel = NSSelectorFromString(@"setCurrentInputMode:");
+        if (imc && [imc respondsToSelector:enabledSel] && [imc respondsToSelector:curModeSel] && [imc respondsToSelector:setCurSel]) {
+            NSArray *enabled = ((id (*)(id, SEL))objc_msgSend)(imc, enabledSel);
+            id curObj = ((id (*)(id, SEL))objc_msgSend)(imc, curModeSel);
+            if (enabled.count > 1) {
+                NSUInteger idx = curObj ? [enabled indexOfObject:curObj] : NSNotFound;
+                NSUInteger nextIdx = (idx == NSNotFound) ? 0 : ((idx + 1) % enabled.count);
+                ((void (*)(id, SEL, id))objc_msgSend)(imc, setCurSel, enabled[nextIdx]);
+                refreshOverlay();
+            }
+        }
+    }
+}
+
 @implementation MMKeyboardOverlayView {
     CGSize _lastBuiltSize;
     NSInteger _lastBuiltLayer;
@@ -1036,16 +1154,7 @@ static UIImage *MMRenderCombiningKeyImage(unichar markChar, CGSize btnSize, CGFl
     } else if (ktype == 4) {
         // Globe: switch to next active keyboard
         if (impl) {
-            SEL sel1 = NSSelectorFromString(@"setInputModeToNextInPreferredList");
-            SEL sel2 = NSSelectorFromString(@"nextInputMode");
-            if ([impl respondsToSelector:sel1]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [impl performSelector:sel1];
-            } else if ([impl respondsToSelector:sel2]) {
-                [impl performSelector:sel2];
-#pragma clang diagnostic pop
-            }
+            MMSwitchToNextInputMode(impl, self);
         }
     } else if (ktype == 7) {
         // Emoji: jump directly to Emoji keyboard if enabled, else cycle next keyboard
@@ -1076,16 +1185,7 @@ static UIImage *MMRenderCombiningKeyImage(unichar markChar, CGSize btnSize, CGFl
                 switched = YES;
             }
             if (!switched) {
-                SEL sel1 = NSSelectorFromString(@"setInputModeToNextInPreferredList");
-                SEL sel2 = NSSelectorFromString(@"nextInputMode");
-                if ([impl respondsToSelector:sel1]) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                    [impl performSelector:sel1];
-                } else if ([impl respondsToSelector:sel2]) {
-                    [impl performSelector:sel2];
-#pragma clang diagnostic pop
-                }
+                MMSwitchToNextInputMode(impl, self);
             }
         }
     } else if (ktype == 5 || ktype == 6 || ktype == 0) {
