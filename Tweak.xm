@@ -225,16 +225,43 @@ static void MMInjectWebFontHelper(id targetView, BOOL rescanOnly) {
         [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:@"if(window.__mmScan)window.__mmScan();"];
         return;
     }
-    id hookedFlag = [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:@"window.__mmHooked?(document.body?(document.body.isContentEditable?'ce':'ok'):'nobody'):''"];
+    id hookedFlag = [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:@"window.__mmHooked?(document.body?(document.body.isContentEditable?'ce':'ok'):'nobody'):(document.body&&document.body.isContentEditable?'need_ce':'')"];
     if ([hookedFlag isKindOfClass:[NSString class]] && ([(NSString *)hookedFlag isEqualToString:@"ce"] || [(NSString *)hookedFlag isEqualToString:@"ok"])) {
-        [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:@"if(window.__mmScan)window.__mmScan();"];
+        if (![(NSString *)hookedFlag isEqualToString:@"ce"]) {
+            [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:@"if(window.__mmScan)window.__mmScan();"];
+        }
         objc_setAssociatedObject(targetView, "mmWebInjected", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([(NSString *)hookedFlag isEqualToString:@"ce"]) {
+            objc_setAssociatedObject(targetView, "mmWebScannedMM", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         return;
     }
     NSString *psName = MMResolvedPSName();
     NSString *famName = kMMFontFamily.length > 0 ? kMMFontFamily : psName;
     NSString *escapedPS = [[psName stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
     NSString *escapedFam = [[famName stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    if ([hookedFlag isKindOfClass:[NSString class]] && [(NSString *)hookedFlag isEqualToString:@"need_ce"]) {
+        NSString *ceJS = [NSString stringWithFormat:
+            @"(function(){"
+            "window.__mmHooked=true;"
+            "if(!document.getElementById('__mm_ce')){"
+            "var f=\"'%@','%@',sans-serif\";"
+            "var s=document.createElement('style');s.id='__mm_ce';s.type='text/css';"
+            "s.appendChild(document.createTextNode('body,body *{font-family:'+f+' !important;}'));"
+            "(document.head||document.documentElement).appendChild(s);"
+            "}"
+            "return 'ce';"
+            "})();",
+            escapedPS,
+            escapedFam
+        ];
+        id ceRes = [wv performSelector:@selector(stringByEvaluatingJavaScriptFromString:) withObject:ceJS];
+        if ([ceRes isKindOfClass:[NSString class]] && [(NSString *)ceRes isEqualToString:@"ce"]) {
+            objc_setAssociatedObject(targetView, "mmWebInjected", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(targetView, "mmWebScannedMM", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        return;
+    }
     NSString *dataURI = MMWebFontDataURI();
     NSString *srcCSS = dataURI.length > 0
         ? [NSString stringWithFormat:@"url('%@') format('truetype'),local('%@'),local('%@')", dataURI, escapedPS, escapedFam]
@@ -295,6 +322,8 @@ static void MMApplyFontToInputDelegate(id delegate) {
     UIView *v = (UIView *)delegate;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    Class webDocCls = NSClassFromString(@"UIWebDocumentView");
+    Class textContentCls = NSClassFromString(@"UITextContentView");
     for (int depth = 0; depth < 6 && v; depth++) {
         if ([v isKindOfClass:[UITextField class]]) {
             UITextField *tf = (UITextField *)v;
@@ -314,7 +343,7 @@ static void MMApplyFontToInputDelegate(id delegate) {
                     tv.typingAttributes = mutTA;
                 }
             }
-        } else if (![v isKindOfClass:[UIButton class]] && [v respondsToSelector:@selector(font)] && [v respondsToSelector:@selector(setFont:)]) {
+        } else if (![v isKindOfClass:[UIButton class]] && (!webDocCls || ![v isKindOfClass:webDocCls]) && (!textContentCls || ![v isKindOfClass:textContentCls]) && [v respondsToSelector:@selector(font)] && [v respondsToSelector:@selector(setFont:)]) {
             id curF = [v performSelector:@selector(font)];
             if (!curF || [curF isKindOfClass:[UIFont class]]) {
                 UIFont *f = MMSubstituteUIFont((UIFont *)curF);
@@ -389,101 +418,105 @@ static void MMInsertMyanmarText(NSString *text) {
         unichar prevChar = 0;
         unichar prev2Char = 0;
         BOOL gotPrevFromInput = NO;
+        BOOL needsContext = (MMIsConsonant(newChar) || MMIsMedial(newChar) || newChar == 0x1037);
 
-        if (delegate && [delegate conformsToProtocol:@protocol(UITextInput)]) {
-            id<UITextInput> ti = (id<UITextInput>)delegate;
-            UITextRange *sel = ti.selectedTextRange;
-            if (sel && sel.start) {
-                UITextPosition *prevPos = [ti positionFromPosition:sel.start offset:-1];
-                if (prevPos) {
-                    UITextRange *prevRange = [ti textRangeFromPosition:prevPos toPosition:sel.start];
-                    NSString *prevStr = prevRange ? [ti textInRange:prevRange] : nil;
-                    if (prevStr.length == 1) {
-                        prevChar = [prevStr characterAtIndex:0];
-                        gotPrevFromInput = YES;
-                        UITextPosition *prev2Pos = [ti positionFromPosition:sel.start offset:-2];
-                        if (prev2Pos) {
-                            UITextRange *prev2Range = [ti textRangeFromPosition:prev2Pos toPosition:prevPos];
-                            NSString *prev2Str = prev2Range ? [ti textInRange:prev2Range] : nil;
-                            if (prev2Str.length == 1) {
-                                prev2Char = [prev2Str characterAtIndex:0];
+        if (needsContext) {
+            BOOL skipUITextInput = (gMMRecentLen > 0);
+            if (!skipUITextInput && delegate && [delegate conformsToProtocol:@protocol(UITextInput)]) {
+                id<UITextInput> ti = (id<UITextInput>)delegate;
+                UITextRange *sel = ti.selectedTextRange;
+                if (sel && sel.start) {
+                    UITextPosition *prevPos = [ti positionFromPosition:sel.start offset:-1];
+                    if (prevPos) {
+                        UITextRange *prevRange = [ti textRangeFromPosition:prevPos toPosition:sel.start];
+                        NSString *prevStr = prevRange ? [ti textInRange:prevRange] : nil;
+                        if (prevStr.length == 1) {
+                            prevChar = [prevStr characterAtIndex:0];
+                            gotPrevFromInput = YES;
+                            UITextPosition *prev2Pos = [ti positionFromPosition:sel.start offset:-2];
+                            if (prev2Pos) {
+                                UITextRange *prev2Range = [ti textRangeFromPosition:prev2Pos toPosition:prevPos];
+                                NSString *prev2Str = prev2Range ? [ti textInRange:prev2Range] : nil;
+                                if (prev2Str.length == 1) {
+                                    prev2Char = [prev2Str characterAtIndex:0];
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Fallback to recent input buffer when WebView/CKTextContentView lags or returns nil for UITextInput
-        BOOL useRecent = NO;
-        if (gMMRecentLen > 0) {
-            unichar recPrev = gMMRecentBuf[gMMRecentLen - 1];
-            if (!gotPrevFromInput) {
-                useRecent = YES;
-            } else if (prevChar != 0x1031 && prevChar != 0x103C && prevChar != 0x103A && elapsedSinceLast < 2.5 && (recPrev == 0x1031 || recPrev == 0x103C || recPrev == 0x103A)) {
-                useRecent = YES;
-            }
-        }
-        if (useRecent) {
-            prevChar = gMMRecentBuf[gMMRecentLen - 1];
-            prev2Char = (gMMRecentLen >= 2) ? gMMRecentBuf[gMMRecentLen - 2] : 0;
-        } else if (prev2Char == 0 && gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == prevChar) {
-            prev2Char = gMMRecentBuf[gMMRecentLen - 2];
-        }
-
-        // Visual-order E vowel (U+1031) + Consonant -> Consonant + U+1031
-        // Only reorder when U+1031 is NOT already attached to a preceding consonant or medial (e.g. လေ + င -> လေင)
-        if (prevChar == 0x1031 && MMIsConsonant(newChar) && !(MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
-            [impl deleteFromInput];
-            [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
-            if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
-            MMRecentPushChar(newChar);
-            MMRecentPushChar(0x1031);
-            return;
-        }
-        // Medial after U+1031 -> slide medial before U+1031
-        if (prevChar == 0x1031 && MMIsMedial(newChar) && (MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
-            [impl deleteFromInput];
-            [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
-            if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
-            MMRecentPushChar(newChar);
-            MMRecentPushChar(0x1031);
-            return;
-        }
-        // Medial Ra (U+103C) typed before Consonant -> Consonant + U+103C (or U+1031+U+103C+C -> C+U+103C+U+1031)
-        // Only reorder when U+103C is NOT already attached to a preceding consonant (e.g. ခြ + င -> ခြင)
-        if (prevChar == 0x103C && MMIsConsonant(newChar) && !MMIsConsonant(prev2Char)) {
-            if (prev2Char == 0x1031) {
-                unichar prev3Char = (gMMRecentLen >= 3 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031)
-                    ? gMMRecentBuf[gMMRecentLen - 3] : 0;
-                if (!(MMIsConsonant(prev3Char) || MMIsMedial(prev3Char))) {
-                    [impl deleteFromInput];
-                    [impl deleteFromInput];
-                    [impl addInputString:[NSString stringWithFormat:@"%C%C%C", newChar, (unichar)0x103C, (unichar)0x1031]];
-                    if (gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031) {
-                        gMMRecentLen -= 2;
-                    }
-                    MMRecentPushChar(newChar);
-                    MMRecentPushChar(0x103C);
-                    MMRecentPushChar(0x1031);
-                    return;
+            // Fallback to recent input buffer when WebView/CKTextContentView lags or returns nil for UITextInput
+            BOOL useRecent = NO;
+            if (gMMRecentLen > 0) {
+                unichar recPrev = gMMRecentBuf[gMMRecentLen - 1];
+                if (!gotPrevFromInput) {
+                    useRecent = YES;
+                } else if (prevChar != 0x1031 && prevChar != 0x103C && prevChar != 0x103A && elapsedSinceLast < 2.5 && (recPrev == 0x1031 || recPrev == 0x103C || recPrev == 0x103A)) {
+                    useRecent = YES;
                 }
             }
-            [impl deleteFromInput];
-            [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x103C]];
-            if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C) gMMRecentLen--;
-            MMRecentPushChar(newChar);
-            MMRecentPushChar(0x103C);
-            return;
-        }
-        // Asat (U+103A) + Dot Below (U+1037) -> U+1037 + U+103A
-        if (prevChar == 0x103A && newChar == 0x1037) {
-            [impl deleteFromInput];
-            [impl addInputString:@"\u1037\u103A"];
-            if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103A) gMMRecentLen--;
-            MMRecentPushChar(0x1037);
-            MMRecentPushChar(0x103A);
-            return;
+            if (useRecent) {
+                prevChar = gMMRecentBuf[gMMRecentLen - 1];
+                prev2Char = (gMMRecentLen >= 2) ? gMMRecentBuf[gMMRecentLen - 2] : 0;
+            } else if (prev2Char == 0 && gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == prevChar) {
+                prev2Char = gMMRecentBuf[gMMRecentLen - 2];
+            }
+
+            // Visual-order E vowel (U+1031) + Consonant -> Consonant + U+1031
+            // Only reorder when U+1031 is NOT already attached to a preceding consonant or medial (e.g. လေ + င -> လေင)
+            if (prevChar == 0x1031 && MMIsConsonant(newChar) && !(MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
+                [impl deleteFromInput];
+                [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
+                if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
+                MMRecentPushChar(newChar);
+                MMRecentPushChar(0x1031);
+                return;
+            }
+            // Medial after U+1031 -> slide medial before U+1031
+            if (prevChar == 0x1031 && MMIsMedial(newChar) && (MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
+                [impl deleteFromInput];
+                [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
+                if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
+                MMRecentPushChar(newChar);
+                MMRecentPushChar(0x1031);
+                return;
+            }
+            // Medial Ra (U+103C) typed before Consonant -> Consonant + U+103C (or U+1031+U+103C+C -> C+U+103C+U+1031)
+            // Only reorder when U+103C is NOT already attached to a preceding consonant (e.g. ခြ + င -> ခြင)
+            if (prevChar == 0x103C && MMIsConsonant(newChar) && !MMIsConsonant(prev2Char)) {
+                if (prev2Char == 0x1031) {
+                    unichar prev3Char = (gMMRecentLen >= 3 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031)
+                        ? gMMRecentBuf[gMMRecentLen - 3] : 0;
+                    if (!(MMIsConsonant(prev3Char) || MMIsMedial(prev3Char))) {
+                        [impl deleteFromInput];
+                        [impl deleteFromInput];
+                        [impl addInputString:[NSString stringWithFormat:@"%C%C%C", newChar, (unichar)0x103C, (unichar)0x1031]];
+                        if (gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031) {
+                            gMMRecentLen -= 2;
+                        }
+                        MMRecentPushChar(newChar);
+                        MMRecentPushChar(0x103C);
+                        MMRecentPushChar(0x1031);
+                        return;
+                    }
+                }
+                [impl deleteFromInput];
+                [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x103C]];
+                if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C) gMMRecentLen--;
+                MMRecentPushChar(newChar);
+                MMRecentPushChar(0x103C);
+                return;
+            }
+            // Asat (U+103A) + Dot Below (U+1037) -> U+1037 + U+103A
+            if (prevChar == 0x103A && newChar == 0x1037) {
+                [impl deleteFromInput];
+                [impl addInputString:@"\u1037\u103A"];
+                if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103A) gMMRecentLen--;
+                MMRecentPushChar(0x1037);
+                MMRecentPushChar(0x103A);
+                return;
+            }
         }
 
         MMRecentPushChar(newChar);
@@ -1746,6 +1779,11 @@ static void MMInjectWebFontInViewTree(UIView *view, int depth) {
     }
 }
 
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    MMResetRecentBuffer();
+    %orig;
+}
+
 %end
 
 @interface UITextContentView : UIView
@@ -1819,6 +1857,11 @@ static void MMInjectWebFontInViewTree(UIView *view, int depth) {
     }
 }
 
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    MMResetRecentBuffer();
+    %orig;
+}
+
 %end
 
 %hook UIWebDocumentView
@@ -1828,6 +1871,11 @@ static void MMInjectWebFontInViewTree(UIView *view, int depth) {
     if (MMStringHasMyanmar(text)) {
         MMInjectWebFontHelper(self, NO);
     }
+}
+
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    MMResetRecentBuffer();
+    %orig;
 }
 
 - (void)webView:(id)webView didFinishLoadForFrame:(id)frame {
