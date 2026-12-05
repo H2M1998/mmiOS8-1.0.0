@@ -369,6 +369,10 @@ static unichar gMMRecentBuf[4] = {0, 0, 0, 0};
 static int gMMRecentLen = 0;
 static void *gMMRecentDelegate = NULL;
 static CFAbsoluteTime gMMRecentTime = 0;
+static BOOL gMMPendingE = NO;
+static BOOL gMMPendingRa = NO;
+static BOOL gMMPendingEBeforeRa = NO;
+static BOOL gMMCanSlideMedialIntoE = NO;
 
 static void MMRecentPushChar(unichar c) {
     if (gMMRecentLen < 4) {
@@ -386,11 +390,24 @@ static void MMNotifyBackspace(void) {
         gMMRecentLen--;
     }
     gMMRecentTime = CFAbsoluteTimeGetCurrent();
+    if (gMMPendingRa) {
+        gMMPendingRa = NO;
+        gMMPendingE = (gMMPendingEBeforeRa && gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031);
+        gMMPendingEBeforeRa = NO;
+    } else {
+        gMMPendingE = NO;
+        gMMPendingEBeforeRa = NO;
+    }
+    gMMCanSlideMedialIntoE = NO;
 }
 
 static void MMResetRecentBuffer(void) {
     gMMRecentLen = 0;
     gMMRecentTime = 0;
+    gMMPendingE = NO;
+    gMMPendingRa = NO;
+    gMMPendingEBeforeRa = NO;
+    gMMCanSlideMedialIntoE = NO;
 }
 
 static void MMInsertMyanmarText(NSString *text) {
@@ -406,7 +423,7 @@ static void MMInsertMyanmarText(NSString *text) {
     CFAbsoluteTime elapsedSinceLast = (gMMRecentTime > 0) ? (now - gMMRecentTime) : 999.0;
     void *delPtr = (__bridge void *)delegate;
     if ((delPtr && gMMRecentDelegate && delPtr != gMMRecentDelegate) || elapsedSinceLast > 8.0) {
-        gMMRecentLen = 0;
+        MMResetRecentBuffer();
     }
     if (delPtr) {
         gMMRecentDelegate = delPtr;
@@ -417,12 +434,21 @@ static void MMInsertMyanmarText(NSString *text) {
         unichar newChar = [text characterAtIndex:0];
         unichar prevChar = 0;
         unichar prev2Char = 0;
-        BOOL gotPrevFromInput = NO;
+        BOOL canReorderE = NO;
+        BOOL canSlideMedial = NO;
+        BOOL canReorderRa = NO;
+        BOOL canReorderEBeforeRa = NO;
         BOOL needsContext = (MMIsConsonant(newChar) || MMIsMedial(newChar) || newChar == 0x1037);
 
         if (needsContext) {
-            BOOL skipUITextInput = (gMMRecentLen > 0);
-            if (!skipUITextInput && delegate && [delegate conformsToProtocol:@protocol(UITextInput)]) {
+            if (gMMRecentLen > 0) {
+                prevChar = gMMRecentBuf[gMMRecentLen - 1];
+                prev2Char = (gMMRecentLen >= 2) ? gMMRecentBuf[gMMRecentLen - 2] : 0;
+                canReorderE = (prevChar == 0x1031 && gMMPendingE);
+                canSlideMedial = (prevChar == 0x1031 && gMMCanSlideMedialIntoE);
+                canReorderRa = (prevChar == 0x103C && gMMPendingRa);
+                canReorderEBeforeRa = (prevChar == 0x103C && gMMPendingRa && prev2Char == 0x1031 && gMMPendingEBeforeRa);
+            } else if (delegate && [delegate conformsToProtocol:@protocol(UITextInput)]) {
                 id<UITextInput> ti = (id<UITextInput>)delegate;
                 UITextRange *sel = ti.selectedTextRange;
                 if (sel && sel.start) {
@@ -432,7 +458,6 @@ static void MMInsertMyanmarText(NSString *text) {
                         NSString *prevStr = prevRange ? [ti textInRange:prevRange] : nil;
                         if (prevStr.length == 1) {
                             prevChar = [prevStr characterAtIndex:0];
-                            gotPrevFromInput = YES;
                             UITextPosition *prev2Pos = [ti positionFromPosition:sel.start offset:-2];
                             if (prev2Pos) {
                                 UITextRange *prev2Range = [ti textRangeFromPosition:prev2Pos toPosition:prevPos];
@@ -444,68 +469,66 @@ static void MMInsertMyanmarText(NSString *text) {
                         }
                     }
                 }
+                canReorderE = (prevChar == 0x1031 && !(MMIsConsonant(prev2Char) || MMIsMedial(prev2Char)));
+                canSlideMedial = (prevChar == 0x1031 && (MMIsConsonant(prev2Char) || MMIsMedial(prev2Char)));
+                canReorderRa = (prevChar == 0x103C && !MMIsConsonant(prev2Char));
+                canReorderEBeforeRa = (prevChar == 0x103C && prev2Char == 0x1031 && !MMIsConsonant(prev2Char));
             }
 
-            // Fallback to recent input buffer when WebView/CKTextContentView lags or returns nil for UITextInput
-            BOOL useRecent = NO;
-            if (gMMRecentLen > 0) {
-                unichar recPrev = gMMRecentBuf[gMMRecentLen - 1];
-                if (!gotPrevFromInput) {
-                    useRecent = YES;
-                } else if (prevChar != 0x1031 && prevChar != 0x103C && prevChar != 0x103A && elapsedSinceLast < 2.5 && (recPrev == 0x1031 || recPrev == 0x103C || recPrev == 0x103A)) {
-                    useRecent = YES;
-                }
-            }
-            if (useRecent) {
-                prevChar = gMMRecentBuf[gMMRecentLen - 1];
-                prev2Char = (gMMRecentLen >= 2) ? gMMRecentBuf[gMMRecentLen - 2] : 0;
-            } else if (prev2Char == 0 && gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == prevChar) {
-                prev2Char = gMMRecentBuf[gMMRecentLen - 2];
-            }
-
-            // Visual-order E vowel (U+1031) + Consonant -> Consonant + U+1031
-            // Only reorder when U+1031 is NOT already attached to a preceding consonant or medial (e.g. လေ + င -> လေင)
-            if (prevChar == 0x1031 && MMIsConsonant(newChar) && !(MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
+            // Visual-order pending E vowel (U+1031) + Consonant -> Consonant + U+1031 (e.g. မ + ေ + လ + း -> မလေး)
+            // Already-paired E vowel (e.g. ေ + လ + င -> လေင) has gMMPendingE == NO so it stays with လ
+            if (canReorderE && MMIsConsonant(newChar)) {
                 [impl deleteFromInput];
                 [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
                 if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
                 MMRecentPushChar(newChar);
                 MMRecentPushChar(0x1031);
+                gMMPendingE = NO;
+                gMMPendingRa = NO;
+                gMMPendingEBeforeRa = NO;
+                gMMCanSlideMedialIntoE = YES;
                 return;
             }
-            // Medial after U+1031 -> slide medial before U+1031
-            if (prevChar == 0x1031 && MMIsMedial(newChar) && (MMIsConsonant(prev2Char) || MMIsMedial(prev2Char))) {
+            // Medial after paired U+1031 -> slide medial before U+1031 (e.g. ေ + က + ြ -> ကြေ)
+            if (canSlideMedial && MMIsMedial(newChar)) {
                 [impl deleteFromInput];
                 [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x1031]];
                 if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x1031) gMMRecentLen--;
                 MMRecentPushChar(newChar);
                 MMRecentPushChar(0x1031);
+                gMMPendingE = NO;
+                gMMPendingRa = NO;
+                gMMPendingEBeforeRa = NO;
+                gMMCanSlideMedialIntoE = YES;
                 return;
             }
-            // Medial Ra (U+103C) typed before Consonant -> Consonant + U+103C (or U+1031+U+103C+C -> C+U+103C+U+1031)
-            // Only reorder when U+103C is NOT already attached to a preceding consonant (e.g. ခြ + င -> ခြင)
-            if (prevChar == 0x103C && MMIsConsonant(newChar) && !MMIsConsonant(prev2Char)) {
-                if (prev2Char == 0x1031) {
-                    unichar prev3Char = (gMMRecentLen >= 3 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031)
-                        ? gMMRecentBuf[gMMRecentLen - 3] : 0;
-                    if (!(MMIsConsonant(prev3Char) || MMIsMedial(prev3Char))) {
-                        [impl deleteFromInput];
-                        [impl deleteFromInput];
-                        [impl addInputString:[NSString stringWithFormat:@"%C%C%C", newChar, (unichar)0x103C, (unichar)0x1031]];
-                        if (gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031) {
-                            gMMRecentLen -= 2;
-                        }
-                        MMRecentPushChar(newChar);
-                        MMRecentPushChar(0x103C);
-                        MMRecentPushChar(0x1031);
-                        return;
+            // Visual-order pending Medial Ra (U+103C) + Consonant -> Consonant + U+103C (or E+Ra+C -> C+Ra+E)
+            if (canReorderRa && MMIsConsonant(newChar)) {
+                if (canReorderEBeforeRa) {
+                    [impl deleteFromInput];
+                    [impl deleteFromInput];
+                    [impl addInputString:[NSString stringWithFormat:@"%C%C%C", newChar, (unichar)0x103C, (unichar)0x1031]];
+                    if (gMMRecentLen >= 2 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C && gMMRecentBuf[gMMRecentLen - 2] == 0x1031) {
+                        gMMRecentLen -= 2;
                     }
+                    MMRecentPushChar(newChar);
+                    MMRecentPushChar(0x103C);
+                    MMRecentPushChar(0x1031);
+                    gMMPendingE = NO;
+                    gMMPendingRa = NO;
+                    gMMPendingEBeforeRa = NO;
+                    gMMCanSlideMedialIntoE = YES;
+                    return;
                 }
                 [impl deleteFromInput];
                 [impl addInputString:[NSString stringWithFormat:@"%C%C", newChar, (unichar)0x103C]];
                 if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103C) gMMRecentLen--;
                 MMRecentPushChar(newChar);
                 MMRecentPushChar(0x103C);
+                gMMPendingE = NO;
+                gMMPendingRa = NO;
+                gMMPendingEBeforeRa = NO;
+                gMMCanSlideMedialIntoE = NO;
                 return;
             }
             // Asat (U+103A) + Dot Below (U+1037) -> U+1037 + U+103A
@@ -515,13 +538,38 @@ static void MMInsertMyanmarText(NSString *text) {
                 if (gMMRecentLen > 0 && gMMRecentBuf[gMMRecentLen - 1] == 0x103A) gMMRecentLen--;
                 MMRecentPushChar(0x1037);
                 MMRecentPushChar(0x103A);
+                gMMPendingE = NO;
+                gMMPendingRa = NO;
+                gMMPendingEBeforeRa = NO;
+                gMMCanSlideMedialIntoE = NO;
                 return;
             }
         }
 
+        if (newChar == 0x1031) {
+            gMMPendingE = YES;
+            gMMPendingRa = NO;
+            gMMPendingEBeforeRa = NO;
+            gMMCanSlideMedialIntoE = NO;
+        } else if (newChar == 0x103C) {
+            BOOL hadPendingE = (gMMPendingE && prevChar == 0x1031);
+            gMMPendingEBeforeRa = hadPendingE;
+            gMMPendingE = NO;
+            gMMPendingRa = hadPendingE || !(MMIsConsonant(prevChar) || MMIsMedial(prevChar));
+            gMMCanSlideMedialIntoE = NO;
+        } else {
+            gMMPendingE = NO;
+            gMMPendingRa = NO;
+            gMMPendingEBeforeRa = NO;
+            gMMCanSlideMedialIntoE = NO;
+        }
         MMRecentPushChar(newChar);
     } else {
         gMMRecentLen = 0;
+        gMMPendingE = NO;
+        gMMPendingRa = NO;
+        gMMPendingEBeforeRa = NO;
+        gMMCanSlideMedialIntoE = NO;
     }
 
     [impl addInputString:text];
